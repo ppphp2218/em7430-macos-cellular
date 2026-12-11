@@ -1,0 +1,47 @@
+--- resources/macOS-Cellular/Sources/em7455_operator.c	2026-12-08 01:56:22
++++ em7430-solution/src/em7455_operator.c	2026-12-08 16:12:35
+@@ -3,6 +3,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <stdint.h>
+ #include <libusb.h>
+ 
+ #define IFACE  3
+@@ -13,10 +14,33 @@
+ {
+     libusb_device_handle *h;
+ 
+-    h = libusb_open_device_with_vid_pid(ctx, 0x1199, 0x9071);
+-    if (h)
+-        return h;
++    /*
++     * U9311 / EM7430 适配补丁 #3：
++     * 上游只试 1199:9071；本机 EM7430 因 DOCOMO PRI 固件锁定
++     * AT!USBCOMP，上报 1199:9077。按已知身份依次尝试，
++     * 并允许环境变量 CELLULAR_PID 覆盖。
++     * AT 口在所有已知身份上均为 IF3 / OUT 0x03 / IN 0x84。
++     */
++    {
++        static const uint16_t known_pids[] = {
++            0x9071, 0x9077, 0x9079, 0x901c, 0x901d, 0x9041, 0x9042,
++        };
++        const char *envpid = getenv("CELLULAR_PID");
++        size_t k;
+ 
++        if (envpid && *envpid) {
++            long v = strtol(envpid, NULL, 0);
++            if (v > 0 && v <= 0xffff) {
++                h = libusb_open_device_with_vid_pid(ctx, 0x1199, (uint16_t)v);
++                if (h) return h;
++            }
++        }
++        for (k = 0; k < sizeof(known_pids)/sizeof(known_pids[0]); k++) {
++            h = libusb_open_device_with_vid_pid(ctx, 0x1199, known_pids[k]);
++            if (h) return h;
++        }
++    }
++
+     /* Dell-branded fallback, daca firmware-ul expune acest ID. */
+     return libusb_open_device_with_vid_pid(ctx, 0x413c, 0x81b6);
+ }

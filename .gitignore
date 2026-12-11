@@ -1,0 +1,23 @@
+# ---- 构建产物 ----
+bin/
+*.o
+*.dylib
+.DS_Store
+
+# ---- 日志 ----
+logs/
+*.log
+
+# ---- Xcode / Swift ----
+.build/
+*.xcodeproj
+xcuserdata/
+
+# ---- 系统生成 ----
+Thumbs.db
+
+# ---- 机器本地配置（含个人路径/凭据，勿提交） ----
+local.em7430.cellular.plist
+.env
+*.pem
+*.key

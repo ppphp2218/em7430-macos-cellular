@@ -1,0 +1,312 @@
+--- resources/macOS-Cellular/Sources/mbim_lte.c	2026-12-08 01:56:22
++++ em7430-solution/src/mbim_lte.c	2026-12-08 16:15:01
+@@ -19,11 +19,103 @@
+ #include <SystemConfiguration/SystemConfiguration.h>
+ 
+ 
++/*
++ * ===== U9311 / EM7430 适配补丁 #1：PID 自适应 =====
++ *
++ * 原实现硬编码 PID 0x9071（Sierra Generic MBIM 身份）。
++ * 本机 EM7430 上报的是 PID 0x9077（DOCOMO PRI 固件锁定，
++ * AT!USBCOMP? / AT!USBPID? 均返回 ERROR，无法切换到 0x9071）。
++ *
++ * 实测本机接口布局与原实现验证过的布局【完全一致】：
++ *   MBIM 控制 IF 12, EP_INT 0x87
++ *   MBIM 数据 IF 13, alt1, bulk OUT 0x04, bulk IN 0x86
++ *   AT        IF 3,  bulk OUT 0x03, bulk IN 0x84
++ * 因此只需把"按固定 PID 打开"改成"按 VID 枚举 + 校验接口布局"。
++ *
++ * PID 可用环境变量 CELLULAR_PID 覆盖（十六进制），便于将来换卡。
++ */
+ #define VID      0x1199
+-#define PID      0x9071
++#define PID      0x9071        /* 保留作回退默认值 */
+ #define IF_CTRL  12
+ #define IF_DATA  13
+ #define EP_INT   0x87
++
++/* 由补丁引入：实际打开的 PID（运行时确定） */
++static uint16_t g_actual_pid = PID;
++
++/*
++ * 打开任意 VID=0x1199 且具备 MBIM 控制接口(IF_CTRL, class 0x02)的设备。
++ * 不硬编码 PID，跳过 QDL/引导模式(0x9070/0x9078)。
++ */
++static libusb_device_handle *open_sierra_mbim(libusb_context *ctx)
++{
++    libusb_device **list;
++    libusb_device_handle *h = NULL;
++    ssize_t n, i;
++    const char *envpid;
++
++    if ((envpid = getenv("CELLULAR_PID")) && *envpid) {
++        long v = strtol(envpid, NULL, 0);
++        if (v > 0 && v <= 0xffff) {
++            h = libusb_open_device_with_vid_pid(ctx, VID, (uint16_t)v);
++            if (h) {
++                g_actual_pid = (uint16_t)v;
++                printf("[open] 使用 CELLULAR_PID 指定身份 1199:%04lX\n", v);
++                return h;
++            }
++            printf("[open] CELLULAR_PID=%s 未匹配到设备，回退到自动枚举\n", envpid);
++        }
++    }
++
++    n = libusb_get_device_list(ctx, &list);
++    if (n < 0) return NULL;
++
++    for (i = 0; i < n; i++) {
++        struct libusb_device_descriptor dd;
++        struct libusb_config_descriptor *cfg = NULL;
++        int has_mbim_ctrl = 0, k;
++
++        if (libusb_get_device_descriptor(list[i], &dd) != 0) continue;
++        if (dd.idVendor != VID) continue;
++        /* 跳过引导/下载模式 */
++        if (dd.idProduct == 0x9070 || dd.idProduct == 0x9078) {
++            printf("[open] 跳过引导模式设备 PID %04X\n", dd.idProduct);
++            continue;
++        }
++        /* 校验是否存在 MBIM 控制接口（CDC Comm, subclass 0x0e） */
++        for (k = 0; k < dd.bNumConfigurations && !has_mbim_ctrl; k++) {
++            int ii, aa;
++            if (libusb_get_config_descriptor(list[i], k, &cfg) != 0) continue;
++            for (ii = 0; ii < cfg->bNumInterfaces; ii++) {
++                const struct libusb_interface *in = &cfg->interface[ii];
++                for (aa = 0; aa < in->num_altsetting; aa++) {
++                    const struct libusb_interface_descriptor *al = &in->altsetting[aa];
++                    if (al->bInterfaceNumber == IF_CTRL &&
++                        al->bInterfaceClass == 0x02) {
++                        has_mbim_ctrl = 1;
++                        break;
++                    }
++                }
++                if (has_mbim_ctrl) break;
++            }
++            libusb_free_config_descriptor(cfg);
++            cfg = NULL;
++        }
++        if (!has_mbim_ctrl) {
++            printf("[open] 跳过 PID %04X（IF%d 无 MBIM 控制接口）\n",
++                   dd.idProduct, IF_CTRL);
++            continue;
++        }
++        if (libusb_open(list[i], &h) == 0) {
++            g_actual_pid = dd.idProduct;
++            printf("[open] 已打开 Sierra 设备 1199:%04X\n", dd.idProduct);
++            break;
++        }
++        h = NULL;
++    }
++    libusb_free_device_list(list, 1);
++    return h;
++}
+ 
+ static const unsigned char basic_uuid[16] = {
+     0xa2,0x89,0xcc,0x33,0xbc,0xbb,0x8b,0x4f,
+@@ -527,6 +619,104 @@
+ {
+     p[0] = v & 0xff;
+     p[1] = (v >> 8) & 0xff;
++}
++
++/*
++ * ===== U9311 / EM7430 适配补丁 #2：路由策略可控 =====
++ *
++ * 原实现无条件添加 0.0.0.0/1 + 128.0.0.0/1 两条路由，
++ * 这会【顶掉当前 Wi-Fi 的默认路由】，全部流量改走蜂窝。
++ * 本机日常在用 Wi-Fi（en1, 192.168.1.211），首次调通阶段
++ * 不应静默改变全局路由。
++ *
++ * 由环境变量 CELLULAR_ROUTE_MODE 控制：
++ *   "override"  上游原始行为：加两条 /1，蜂窝接管默认路由
++ *   "keep"      （默认，推荐）只配 IP，不改任何路由。
++ *               验证用 ping -b <utun> 绑定接口，无需改路由。
++ *   "net:A,B"   只为指定网段加路由（如 net:1.1.1.0/24）
++ *   "none"      不加路由
++ */
++static const char *route_mode(void)
++{
++    const char *m = getenv("CELLULAR_ROUTE_MODE");
++    return (m && *m) ? m : "keep";
++}
++
++/* 构造 route add 命令；返回 0 表示无需执行 */
++static int build_route_add(char *cmd, size_t sz, const char *ifname)
++{
++    const char *mode = route_mode();
++
++    if (strcmp(mode, "keep") == 0 || strcmp(mode, "none") == 0) {
++        printf("[route] CELLULAR_ROUTE_MODE=%s -> 不修改路由表\n", mode);
++        return 0;
++    }
++    if (strcmp(mode, "override") == 0) {
++        snprintf(cmd, sz,
++                 "/sbin/route -n add -net 0.0.0.0/1 -interface %s && "
++                 "/sbin/route -n add -net 128.0.0.0/1 -interface %s",
++                 ifname, ifname);
++        return 1;
++    }
++    if (strncmp(mode, "net:", 4) == 0) {
++        char list[512];
++        char *tok, *save = NULL;
++        size_t used = 0;
++        int first = 1;
++
++        snprintf(list, sizeof(list), "%s", mode + 4);
++        cmd[0] = 0;
++        for (tok = strtok_r(list, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
++            char one[256];
++            while (*tok == ' ') tok++;
++            if (!*tok) continue;
++            snprintf(one, sizeof(one), "%s/sbin/route -n add -net %s -interface %s",
++                     first ? "" : " && ", tok, ifname);
++            first = 0;
++            used += strlen(one);
++            if (used >= sz - 1) { printf("[route] 网段列表过长，已截断\n"); break; }
++            strncat(cmd, one, sz - strlen(cmd) - 1);
++        }
++        return cmd[0] ? 1 : 0;
++    }
++    printf("[route] 未知 CELLULAR_ROUTE_MODE='%s'，按 keep 处理\n", mode);
++    return 0;
++}
++
++/* 构造 route delete 命令；返回 0 表示无需执行 */
++static int build_route_del(char *cmd, size_t sz, const char *ifname)
++{
++    const char *mode = route_mode();
++
++    if (strcmp(mode, "keep") == 0 || strcmp(mode, "none") == 0)
++        return 0;
++    if (strcmp(mode, "override") == 0) {
++        snprintf(cmd, sz,
++                 "/sbin/route -n delete -net 0.0.0.0/1 -interface %s >/dev/null 2>&1; "
++                 "/sbin/route -n delete -net 128.0.0.0/1 -interface %s >/dev/null 2>&1",
++                 ifname, ifname);
++        return 1;
++    }
++    if (strncmp(mode, "net:", 4) == 0) {
++        char list[512];
++        char *tok, *save = NULL;
++        int first = 1;
++
++        snprintf(list, sizeof(list), "%s", mode + 4);
++        cmd[0] = 0;
++        for (tok = strtok_r(list, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
++            char one[256];
++            while (*tok == ' ') tok++;
++            if (!*tok) continue;
++            snprintf(one, sizeof(one),
++                     "%s/sbin/route -n delete -net %s -interface %s >/dev/null 2>&1",
++                     first ? "" : "; ", tok, ifname);
++            first = 0;
++            strncat(cmd, one, sz - strlen(cmd) - 1);
++        }
++        return cmd[0] ? 1 : 0;
++    }
++    return 0;
+ }
+ 
+ static int create_utun(char *ifname, size_t ifname_size)
+@@ -1152,7 +1342,7 @@
+     if (libusb_init(&ctx) != 0)
+         return 1;
+ 
+-    h = libusb_open_device_with_vid_pid(ctx, VID, PID);
++    h = open_sierra_mbim(ctx);   /* patch #1: PID-adaptive enumeration */
+     if (!h) {
+         printf("EM7455 nu a fost gă�sit\n");
+         return 1;
+@@ -1675,28 +1865,51 @@
+                              * Nu schimbă�m default route.
+                              * Numai DNS1 este trimis prin LTE.
+                              */
+-                            snprintf(
+-                                cmd, sizeof(cmd),
+-                                "/sbin/route -n add -net 0.0.0.0/1 -interface %s && /sbin/route -n add -net 128.0.0.0/1 -interface %s",
+-                                ifname, ifname
+-                            );
+-
+-                            printf("$ %s\n", cmd);
+-
+-                            int rr = system(cmd);
++                            /* patch #2: route policy via CELLULAR_ROUTE_MODE */
++                            int rr = 0;
++                            if (build_route_add(cmd, sizeof(cmd), ifname)) {
++                                printf("$ %s\n", cmd);
++                                rr = system(cmd);
++                                if (rr != 0)
++                                    printf("[route] 路由添加返回非零(%d)；蜂窝仍可用 ping -b %s 验证\n",
++                                           rr, ifname);
++                            } else {
++                                printf("[route] keep 模式：未改动路由表\n");
++                            }
+ 
+                             if (rr == 0) {
+ 
+-                                SCDynamicStoreRef lte_store =
+-                                    publish_lte_state(
+-                                        ifname,
+-                                        srcs,
+-                                        gws,
+-                                        dnss,
+-                                        dns2s
+-                                    );
++                                /*
++                                 * ===== 适配补丁 #4：DNS 发布策略 =====
++                                 *
++                                 * 原实现在此无条件调用 publish_lte_state()，
++                                 * 通过 SCDynamicStoreAddTemporaryValue 把蜂窝
++                                 * DNS 注入系统解析器。keep/none 模式下我们不改
++                                 * 路由，此时再改系统 DNS 会干扰 Wi-Fi 正常解析。
++                                 *
++                                 * 因此：仅在 override / net: 模式下发布；
++                                 * keep / none 模式下跳过，改为打印 DNS 供
++                                 * 手动验证（如 dig @<dns> -b <utun>）。
++                                 */
++                                SCDynamicStoreRef lte_store = NULL;
++                                int publish_required = 0;
++                                {
++                                    const char *rm = route_mode();
++                                    publish_required = (strcmp(rm, "keep") != 0 &&
++                                                        strcmp(rm, "none") != 0);
++                                    if (publish_required) {
++                                        lte_store = publish_lte_state(
++                                            ifname, srcs, gws, dnss, dns2s);
++                                    } else {
++                                        printf("[dns] CELLULAR_ROUTE_MODE=%s -> "
++                                               "不发布系统 DNS\n", rm);
++                                        printf("[dns] 蜂窝 DNS1=%s DNS2=%s"
++                                               "（可用 dig @%s 验证）\n",
++                                               dnss, dns2s, dnss);
++                                    }
++                                }
+ 
+-                                if (!lte_store) {
++                                if (publish_required && !lte_store) {
+                                     fprintf(stderr,
+                                             "ATENȃ�IE: DNS LTE nu a fost publicat.\n");
+                                 }
+@@ -1830,15 +2043,12 @@
+                                  * Elimină�m numai rutele /1 create de noi.
+                                  * Default route original nu a fost modificat.
+                                  */
+-                                snprintf(
+-                                    cmd, sizeof(cmd),
+-                                    "/sbin/route -n delete -net 0.0.0.0/1 -interface %s >/dev/null 2>&1; "
+-                                    "/sbin/route -n delete -net 128.0.0.0/1 -interface %s >/dev/null 2>&1",
+-                                    ifname, ifname
+-                                );
++                                /* patch #2: 按同一策略清理路由 */
++                                if (build_route_del(cmd, sizeof(cmd), ifname)) {
++                                    system(cmd);
++                                    printf("Rutele LTE eliminate.\n");
++                                }
+ 
+-                                system(cmd);
+-
+                                 printf("Rutele LTE eliminate.\n");
+ 
+                             } else {

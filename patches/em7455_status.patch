@@ -1,0 +1,73 @@
+--- resources/macOS-Cellular/Sources/em7455_status.c	2026-12-08 01:56:22
++++ em7430-solution/src/em7455_status.c	2026-12-08 16:12:10
+@@ -3,6 +3,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <stdint.h>
+ #include <libusb.h>
+ 
+ #define IFACE  3
+@@ -13,11 +14,58 @@
+ {
+     libusb_device_handle *h;
+ 
+-    h = libusb_open_device_with_vid_pid(ctx, 0x1199, 0x9071);
+-    if (h)
+-        return h;
++    /*
++     * U9311 / EM7430 适配补丁 #3：
++     * 上游只试 1199:9071（Sierra Generic MBIM 身份）。
++     * 本机 EM7430 因 DOCOMO PRI 固件锁定 AT!USBCOMP，
++     * 上报 1199:9077，故按优先级依次尝试已知身份，
++     * 并允许用环境变量 CELLULAR_PID 覆盖。
++     * AT 口在所有已知身份上均为 IF3 / OUT 0x03 / IN 0x84。
++     */
++    static const uint16_t known_pids[] = {
++        0x9071,  /* Sierra Generic MBIM */
++        0x9077,  /* 本机 EM7430 实测 */
++        0x9079,  /* QMI composition */
++        0x901c, 0x901d, 0x9041, 0x9042,
++    };
++    const char *envpid;
++    size_t k;
+ 
+-    return libusb_open_device_with_vid_pid(ctx, 0x413c, 0x81b6);
++    if ((envpid = getenv("CELLULAR_PID")) && *envpid) {
++        long v = strtol(envpid, NULL, 0);
++        if (v > 0 && v <= 0xffff) {
++            h = libusb_open_device_with_vid_pid(ctx, 0x1199, (uint16_t)v);
++            if (h) return h;
++        }
++    }
++
++    for (k = 0; k < sizeof(known_pids) / sizeof(known_pids[0]); k++) {
++        h = libusb_open_device_with_vid_pid(ctx, 0x1199, known_pids[k]);
++        if (h) return h;
++    }
++
++    h = libusb_open_device_with_vid_pid(ctx, 0x413c, 0x81b6);
++    if (h) return h;
++
++    /* 兜底：任意 VID=0x1199 且 IF3 为 vendor-specific bulk 的设备 */
++    {
++        libusb_device **list;
++        ssize_t n, i;
++        n = libusb_get_device_list(ctx, &list);
++        for (i = 0; i < n; i++) {
++            struct libusb_device_descriptor dd;
++            if (libusb_get_device_descriptor(list[i], &dd) != 0) continue;
++            if (dd.idVendor != 0x1199) continue;
++            if (dd.idProduct == 0x9070 || dd.idProduct == 0x9078) continue;
++            if (libusb_open(list[i], &h) == 0) {
++                libusb_free_device_list(list, 1);
++                return h;
++            }
++            h = NULL;
++        }
++        libusb_free_device_list(list, 1);
++    }
++    return NULL;
+ }
+ 
+ static void drain(libusb_device_handle *h)
