@@ -1,5 +1,7 @@
 # EM7430 macOS Cellular
 
+中文 · [English](README.en.md)
+
 Sierra Wireless **EM7430** 4G LTE WWAN 网卡在 macOS（Hackintosh）上的**用户态蜂窝驱动栈**。
 
 针对富士通 LIFEBOOK U9311 黑苹果（macOS Sequoia + OpenCore）内置的 EM7430 网卡，从
